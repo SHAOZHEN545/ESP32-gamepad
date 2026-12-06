@@ -6,6 +6,41 @@ uint8_t ns_input_report[NS_INPUT_REPORT_BUFFERSIZE] = {};
 uint16_t ns_input_report_size = 50;
 uint16_t ns_report_timer;
 
+/* The timer is advanced by the 0x30 report task and by sub-command replies
+ * built in the Bluetooth callback task, so the increment must be atomic. */
+static portMUX_TYPE s_report_timer_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static uint8_t ns_report_next_timer(void)
+{
+    uint8_t value;
+    portENTER_CRITICAL(&s_report_timer_lock);
+    value = (uint8_t) ns_report_timer;
+    ns_report_timer = (ns_report_timer + 1) & 0xFF;
+    portEXIT_CRITICAL(&s_report_timer_lock);
+    return value;
+}
+
+static uint8_t ns_report_battconn_byte(void)
+{
+    return (uint8_t) ((ns_controller_data.battery_level_full << 4) | ns_controller_data.connection_info);
+}
+
+// Writes buttons and sticks (report bytes 2-11) into any report buffer.
+static void ns_report_fill_input_full(uint8_t *report, ns_input_long_s *ns_input_long)
+{
+    report[2] = ns_input_long->right_buttons;
+    report[3] = ns_input_long->shared_buttons;
+    report[4] = ns_input_long->left_buttons;
+
+    report[5] = (ns_input_long->ls_x & 0xFF);
+    report[6] = (ns_input_long->ls_x & 0xF00) >> 8;
+    report[7] = (ns_input_long->ls_y & 0xFF0) >> 4;
+    report[8] = (ns_input_long->rs_x & 0xFF);
+    report[9] = (ns_input_long->rs_x & 0xF00) >> 8;
+    report[10] = (ns_input_long->rs_y & 0xFF0) >> 4;
+    report[11] = 0x08;
+}
+
 // Clear the outgoing report data
 void ns_report_clear(void)
 {
@@ -33,39 +68,19 @@ void ns_report_setsubcmd(uint8_t sub_cmd)
 // Set the outgoing report timer parameter and increment the timer (Byte 1).
 void ns_report_settimer(void)
 {
-    ns_input_report[0] = ns_report_timer;
-    if(ns_report_timer + 1 > 255)
-    {
-        ns_report_timer = 0;
-    }
-    else ns_report_timer += 1;
+    ns_input_report[0] = ns_report_next_timer();
 }
 
 // Set the outgoing report to include battery/connection byte (Byte 2).
 void ns_report_setbattconn(void)
 {
-    uint8_t tmp_bat = (ns_controller_data.battery_level_full << 4);
-    tmp_bat |= ns_controller_data.connection_info;
-    ns_input_report[1] = tmp_bat;
+    ns_input_report[1] = ns_report_battconn_byte();
 }
 
 // Sets the input report for full mode.
 void ns_report_setinputreport_full(ns_input_long_s *ns_input_long)
 {
-    ns_input_report[2] = ns_input_long->right_buttons;
-    ns_input_report[3] = ns_input_long->shared_buttons;
-    ns_input_report[4] = ns_input_long->left_buttons;
-
-    // Set sticks directly from hoja_analog_data
-    // Saves cycles :)
-    ns_input_report[5] = (ns_input_long->ls_x & 0xFF);
-    ns_input_report[6] = (ns_input_long->ls_x & 0xF00) >> 8;
-    //ns_input_report[7] |= (g_stick_data.lsy & 0xF) << 4;
-    ns_input_report[7] = (ns_input_long->ls_y & 0xFF0) >> 4;
-    ns_input_report[8] = (ns_input_long->rs_x & 0xFF);
-    ns_input_report[9] = (ns_input_long->rs_x & 0xF00) >> 8;
-    ns_input_report[10] = (ns_input_long->rs_y & 0xFF0) >> 4;
-    ns_input_report[11] = 0x08;
+    ns_report_fill_input_full(ns_input_report, ns_input_long);
 }
 
 // Sets the input report for short mode.
@@ -195,6 +210,14 @@ void ns_report_task_sendstandard(void * parameters)
     ns_input_long_s ns_input_long   = {0};
     ns_input_long_s ns_input_long_last   = {0};
 
+    /* This task builds its reports in its own buffer. The shared
+     * ns_input_report buffer belongs to sub-command replies, which the
+     * Bluetooth callback task builds and which can preempt this task. */
+    uint8_t report[NS_REPORT_STANDARD_LEN];
+
+    const TickType_t period = (pdMS_TO_TICKS(10) > 0) ? pdMS_TO_TICKS(10) : 1;
+    TickType_t last_wake = xTaskGetTickCount();
+
     for(;;)
     {
         // Check the sticks once
@@ -205,28 +228,25 @@ void ns_report_task_sendstandard(void * parameters)
         // Sixaxis reports are time-based, so continue sending at the input
         // cadence while the Switch has enabled IMU input.
         if (ns_input_compare_full(&ns_input_long, &ns_input_long_last) || ns_imu_is_enabled())
-        {   
-            ns_report_clear();
-        
-            // Report ID is const now. REMOVE
-            //ns_report_setid(NS_REPORT_FULL);
-            
-            ns_report_setinputreport_full(&ns_input_long);
+        {
+            memset(report, 0, sizeof(report));
+            report[0] = ns_report_next_timer();
+            report[1] = ns_report_battconn_byte();
+            ns_report_fill_input_full(report, &ns_input_long);
+            ns_imu_pack_standard_report(report);
 
-            ns_report_settimer();
-            ns_report_setbattconn();
-            ns_imu_pack_standard_report(ns_input_report);
-
-            esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, NS_REPORT_FULL, NS_REPORT_STANDARD_LEN, ns_input_report);
+            esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, NS_REPORT_FULL, NS_REPORT_STANDARD_LEN, report);
 
             // Copy data into "last" buffer for future comparison
             memcpy(&ns_input_long_last, &ns_input_long, sizeof(ns_input_long_s));
         }
-        
+
         // Reset HOJA buttons
         // The reset function called below should be commented out. Otherwise the button status will constantly and wrongly flip while long-pressing buttons
         // hoja_button_reset();
-        vTaskDelay(pdMS_TO_TICKS(10));
+
+        // Keep a steady cadence even when the Bluetooth task preempts us.
+        vTaskDelayUntil(&last_wake, period);
     }
 }
 

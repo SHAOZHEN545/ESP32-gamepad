@@ -5,6 +5,7 @@
 #include "board_config.h"
 #include "driver/i2c.h"
 #include "esp_check.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 
 #define REG_INPUT_0 0x00
@@ -22,6 +23,12 @@
 #define PORT1_RIGHT_STICK_MASK (1U << 6)
 #define PORT1_START_MASK (1U << 5)
 #define PORT1_HOME_MASK (1U << 4)
+
+/* A normal register read takes well under 1 ms at 100 kHz. Keep the timeout
+ * short so a stuck bus cannot freeze the button task for a second. */
+#define READ_TIMEOUT_MS 20
+
+static const char *TAG = "button_expander";
 
 static esp_err_t write_register(uint8_t reg, uint8_t value)
 {
@@ -46,7 +53,7 @@ static esp_err_t read_register(uint8_t reg, uint8_t *value)
     i2c_master_write_byte(cmd, (BOARD_TCA9555_ADDRESS << 1) | I2C_MASTER_READ, true);
     i2c_master_read_byte(cmd, value, I2C_MASTER_NACK);
     i2c_master_stop(cmd);
-    esp_err_t result = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(1000));
+    esp_err_t result = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(READ_TIMEOUT_MS));
     i2c_cmd_link_delete(cmd);
     return result;
 }
@@ -72,9 +79,27 @@ void button_expander_init(void)
 
 button_expander_state_t button_expander_read(void)
 {
-    button_expander_state_t state = {0};
-    ESP_ERROR_CHECK(read_register(REG_INPUT_0, &state.port0));
-    ESP_ERROR_CHECK(read_register(REG_INPUT_1, &state.port1));
+    /* Inputs are active low, so all-ones means "nothing pressed". */
+    static button_expander_state_t s_last_state = {.port0 = 0xFF, .port1 = 0xFF};
+    static uint32_t s_error_count;
+
+    button_expander_state_t state = s_last_state;
+    esp_err_t err0 = read_register(REG_INPUT_0, &state.port0);
+    esp_err_t err1 = read_register(REG_INPUT_1, &state.port1);
+
+    if (err0 != ESP_OK || err1 != ESP_OK) {
+        /* This runs continuously from the button task. A single I2C glitch
+         * used to abort and reboot the board, which looks like a random
+         * disconnect. Keep the last good state and log occasionally. */
+        if ((s_error_count++ % 1000) == 0) {
+            ESP_LOGW(TAG, "TCA9555 read failed (%s / %s), errors so far: %lu",
+                esp_err_to_name(err0), esp_err_to_name(err1),
+                (unsigned long)s_error_count);
+        }
+        return s_last_state;
+    }
+
+    s_last_state = state;
     return state;
 }
 

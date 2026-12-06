@@ -404,7 +404,9 @@ hoja_err_t ble_register_app(util_bt_app_params_s *util_bt_app_params, esp_hid_de
     }
 
     // Register GATTS callback
-    if ((ret = esp_ble_gatts_register_callback(esp_hidd_gatts_event_handler)) != ESP_OK) {
+    esp_gatts_cb_t gatts_cb = util_bt_app_params->ble_gatts_cb ?
+        util_bt_app_params->ble_gatts_cb : esp_hidd_gatts_event_handler;
+    if ((ret = esp_ble_gatts_register_callback(gatts_cb)) != ESP_OK) {
         ESP_LOGE(TAG, "GATTS register callback failed: %d", ret);
         return HOJA_FAIL;
     }

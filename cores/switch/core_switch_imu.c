@@ -15,6 +15,9 @@ typedef struct {
 
 static portMUX_TYPE s_imu_lock = portMUX_INITIALIZER_UNLOCKED;
 static ns_imu_state_s s_imu_state;
+/* Kept outside s_imu_state so ns_imu_init() at core start does not drop a
+ * callback the application registered beforehand. */
+static ns_imu_sample_callback_t s_sample_callback;
 
 static void pack_i16_le(uint8_t *out, int16_t value)
 {
@@ -77,9 +80,17 @@ void ns_imu_set_sample(const ns_imu_sample_s *sample)
     portEXIT_CRITICAL(&s_imu_lock);
 }
 
+void ns_imu_register_sample_callback(ns_imu_sample_callback_t callback)
+{
+    portENTER_CRITICAL(&s_imu_lock);
+    s_sample_callback = callback;
+    portEXIT_CRITICAL(&s_imu_lock);
+}
+
 void ns_imu_pack_standard_report(uint8_t *report)
 {
     ns_imu_sample_s sample;
+    ns_imu_sample_callback_t callback;
     bool enabled;
 
     if (report == NULL) return;
@@ -87,10 +98,19 @@ void ns_imu_pack_standard_report(uint8_t *report)
     portENTER_CRITICAL(&s_imu_lock);
     sample = s_imu_state.sample;
     enabled = s_imu_state.mode != NS_IMU_MODE_OFF;
+    callback = s_sample_callback;
     portEXIT_CRITICAL(&s_imu_lock);
 
     memset(&report[NS_IMU_STANDARD_REPORT_OFFSET], 0, NS_IMU_STANDARD_REPORT_SIZE);
     if (!enabled) return;
+
+    if (callback != NULL) {
+        /* Called outside the lock: the application may read peripherals. */
+        ns_imu_sample_s fresh = {0};
+        callback(&fresh);
+        sample = fresh;
+        ns_imu_set_sample(&fresh);
+    }
 
     for (uint8_t i = 0; i < NS_IMU_SAMPLE_COUNT; ++i) {
         pack_sample(&report[NS_IMU_STANDARD_REPORT_OFFSET + i * NS_IMU_SAMPLE_SIZE], &sample);

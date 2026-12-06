@@ -8,6 +8,28 @@ void ns_comms_handle_command(uint8_t report_id, uint16_t len, uint8_t* p_data)
 {
     const char* TAG = "ns_comms_handle_command";
 
+    /* Only 0x01 (rumble + sub-command) needs a reply. Everything else must
+     * return before touching shared state. In particular, the console sends
+     * 0x10 rumble-only reports continuously while a game vibrates. Handling
+     * them used to clear the shared report buffer, advance the report timer,
+     * and run the analog callback, which drained mouse motion that never
+     * reached a 0x30 report. Rumble itself is not implemented. */
+    if (report_id != COMM_RUMBLE_SUB)
+    {
+        if (report_id != COMM_RUMBLE_ONLY)
+        {
+            ESP_LOGI(TAG, "Unhandled output report: 0x%02X, len %u", report_id, len);
+        }
+        return;
+    }
+
+    // p_data[9] holds the sub-command ID.
+    if (len < SUB_C_DATA_IDX || p_data == NULL)
+    {
+        ESP_LOGW(TAG, "Sub-command report too short: %u", len);
+        return;
+    }
+
     // Clear the report
     ns_report_clear();
     // Set report timer
@@ -24,53 +46,19 @@ void ns_comms_handle_command(uint8_t report_id, uint16_t len, uint8_t* p_data)
     ns_report_setinputreport_full(&input);
     ns_input_report_size = 14;
 
-    switch(report_id)
-    {
-        // Rumble and a sub-command.
-        case COMM_RUMBLE_SUB:
-            ESP_LOGI(TAG, "Sub-command with rumble data received.");
+    // Rumble and a sub-command.
+    ESP_LOGI(TAG, "Sub-command with rumble data received.");
 
-            // Set input report ID
-            ns_report_setid(NS_REPORT_SUBCMD);
+    // Set input report ID
+    ns_report_setid(NS_REPORT_SUBCMD);
 
-            // TODO parse rumble data
+    // TODO parse rumble data
 
-            // Pass off to the sub-command handler.
-            ns_comms_handle_subcommand(p_data[9], len, p_data);
-            
-            // Send input report
-            esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 0x21, ns_input_report_size, ns_input_report);
-            break;
+    // Pass off to the sub-command handler.
+    ns_comms_handle_subcommand(p_data[9], len, p_data);
 
-        // Just Rumble data
-        case COMM_RUMBLE_ONLY:
-            // Not implemented
-
-            break;
-
-        // UNIMPLEMENTED, RETURN STANDARD FULL REPORT
-        // NFC IR MCU firmware update
-        case COMM_NFCIRFWUPDATE:
-            ESP_LOGI(TAG, "NFC/IR FW Update packet received.");
-        // Requesting NFC or IR data to be sent when it's ready.
-        case COMM_NFCIR_REQUEST:
-            ESP_LOGI(TAG, "NFC/IR Data request received.");
-        // Unrecognized command
-        default:
-            ESP_LOGI(TAG, "Unrecognized request received: %X, %X", report_id, p_data[9]);
-
-
-            ESP_LOGI(TAG, "FULL DUMP:\n");
-            for(uint8_t i = 0; i < len; i++)
-            {
-                ESP_LOGI("%d: ", "%X", p_data[i]);
-            }
-            // Set input report ID
-            
-            //ns_report_setid(COMM_RID_STANDARDFULL);
-
-            break;
-    }
+    // Send input report
+    esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 0x21, ns_input_report_size, ns_input_report);
 
 }
 

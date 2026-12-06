@@ -100,10 +100,16 @@ is mapped with inverted sign to synthetic gyro Z (yaw), and vertical mouse
 motion to gyro X (pitch). Both signs were flipped after the first hardware
 test reported reversed aim on both axes. The
 Switch's `0x40` IMU-enable command must be active before those samples are sent.
-The CH9350 does not provide acceleration, so all accelerometer axes are zero.
-Mouse deltas are drained at the roughly 10 ms Switch report cadence, scaled
-and clamped to the signed 16-bit report range, and reset to zero whenever ZR
-is not held. `BOARD_MOUSE_GYRO_YAW_RAW_PER_DELTA` controls horizontal aim
+The CH9350 does not provide acceleration, so the accelerometer axes are zero
+unless `BOARD_MOUSE_GYRO_ACCEL_Z_RAW` is set (default 0; an experimental
+gravity value, about ±4096 for 1 g).
+The UART reader forwards each CH9350 frame within about a millisecond. The
+mouse delta is drained exactly once per Switch `0x30` report (roughly every
+10 ms), in the report task's IMU callback. It is then scaled, clamped to the
+signed 16-bit report range, and sent as zero whenever ZR is not held. Before
+2026-12-04, every `0x10` rumble packet from the console also drained the
+delta, so mouse motion was lost whenever a game vibrated.
+`BOARD_MOUSE_GYRO_YAW_RAW_PER_DELTA` controls horizontal aim
 (mouse X, currently 40); `BOARD_MOUSE_GYRO_PITCH_RAW_PER_DELTA` controls
 vertical aim (mouse Y, currently 150). Smaller values slow the corresponding
 axis; each change requires a rebuild and flash. Earlier test values were 55/150,

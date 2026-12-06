@@ -115,3 +115,121 @@ before starting behavior changes.
   and reports that this feels more comfortable. These are the current source
   values. The exact flashed build and test sequence were not recorded; a clean
   build from the previous 72/96 source does not validate these newer values.
+
+## Erratic TOTK aim and XInput "connected, no input" fixes — 2026-12-04
+
+### Reports that prompted this change
+
+- Switch: mouse-gyro bow aiming in *Tears of the Kingdom* became erratic and
+  lagged the mouse. Inverting gyro on the Switch did not help. The flashed
+  build at the time was not identified. The newest local build before this
+  change was `00afc2b-dirty` (yaw 40 / pitch 150).
+- XInput: sometimes the PC showed the controller as connected, but Steam saw
+  no input until the PC pairing was removed and redone. Repository history
+  shows no earlier fix for this; it has simply not recurred lately.
+
+### Shared-library changes and why
+
+These are under `cores/` and `utilities/`, so they affect every app in this
+checkout. Both Switch and XInput must be retested.
+
+- `cores/switch/core_switch_comms.c`: the handler for console output reports
+  now returns immediately for everything except `0x01` sub-commands. Before,
+  every `0x10` rumble packet cleared the shared report buffer, advanced the
+  report timer, and ran the analog callback. That callback drained the
+  CH9350 delta, and the next `0x30` report overwrote the result, so motion
+  was lost while a game vibrated (as when drawing a bow). This is the leading
+  hypothesis for the erratic aim, not yet confirmed on hardware.
+- `cores/switch/core_switch_reports.c`: the `0x30` task builds its report in
+  its own buffer (sub-command replies, built in the Bluetooth task, could
+  preempt it mid-build), advances the timer atomically, and uses
+  `vTaskDelayUntil` for a steady 10 ms cadence. The report contents and rate
+  are otherwise unchanged.
+- `cores/switch/core_switch_imu.c/.h`: new `ns_imu_register_sample_callback()`.
+  The `0x30` task calls it once per sent report, so each mouse delta reaches
+  exactly one report.
+- `cores/switch/core_switch_controller.c`: `0x30` task stack 2048 → 3072 bytes
+  for margin.
+- `cores/core_bt_xinput.c`:
+  - The send loop computed `8 / portTICK_PERIOD_MS` = 0 at the 100 Hz tick and
+    spun, sending a notification on every change. It is now paced at one
+    report per tick (10 ms) and resends the current state every 100 ms.
+  - After encryption it re-enables the input report's notification
+    subscription (CCCD), unless the host already wrote it on that connection.
+    ESP-IDF 5.0.1 keeps that subscription in RAM only and refuses to send
+    input without it, while a bonded host may not rewrite it on reconnect.
+    This is the leading hypothesis for "connected, no input", not yet
+    confirmed on hardware.
+  - It requests a 7.5–15 ms connection interval and logs the result. It also
+    explains authentication failures in the log.
+- `utilities/util_bt_hid.c/.h`: optional `ble_gatts_cb` in
+  `util_bt_app_params_s` (NULL keeps the previous handler), so XInput can
+  observe GATT events.
+
+### App-only changes
+
+- `controller_input.c`: mouse-to-gyro moved into the Switch IMU callback. The
+  analog callback no longer consumes mouse motion while IMU input is on.
+- `mouse_input.c`: the CH9350 reader blocks on UART data instead of polling
+  once per 10 ms tick, with RX thresholds of 7 bytes / 3 symbols.
+- `button_expander.c`: a failed TCA9555 read keeps the last state and logs,
+  instead of aborting and rebooting the board. The read timeout is 20 ms
+  instead of 1 s.
+- `board_config.h`: new `BOARD_MOUSE_GYRO_ACCEL_Z_RAW` (default 0, unchanged
+  behavior) for a later gravity experiment.
+
+Deliberately not changed: the stick-calibration typos in
+`ns_controller_applycalibration()`. The right stick reads the same calibration
+bytes, and its `0x80` center offset in `analog_sticks.c` was tuned around the
+current values, so fixing them needs its own stick test. Also unchanged: the
+FreeRTOS tick (100 Hz), the button scan loop, and the Switch pairing loop.
+
+### Build
+
+- `scripts/build-controller.ps1 -Clean` passed with ESP-IDF 5.0.1 for ESP32 on
+  2026-12-04. Output: `apps/controller/build/esp32-gamepad-controller.bin`,
+  app version `6afaeca-dirty`, compile time `Dec 4 2026 23:52:32`. Not flashed
+  and not tested on hardware yet.
+
+### Hardware checks pending
+
+Confirm the boot log shows `App version: 6afaeca-dirty` and
+`Compile time: Dec  4 2026 23:52:32` (or a later rebuild of this source).
+
+Switch (default boot):
+
+- [ ] Pairs and reconnects as a Pro Controller. Buttons and both sticks work.
+- [ ] TOTK: draw the bow with mouse right button. The aim follows the mouse
+  smoothly in both axes, with vibration on.
+- [ ] Same with ZR touch pedal. Release fires and stops aiming.
+- [ ] Sensitivity: motion is no longer lost, so aim may feel faster than with
+  the same 40 / 150 gains before. Retune if needed.
+- [ ] If aim is still erratic, try Switch vibration off, then
+  `BOARD_MOUSE_GYRO_ACCEL_Z_RAW` = 4096 (and -4096), and note which helped.
+
+XInput (B-held boot):
+
+- [ ] Connects to the PC; Steam controller test shows all inputs.
+- [ ] Power-cycle the controller several times with the PC left on. Each time
+  it reconnects with working input, without removing the pairing. Serial log
+  shows `Re-enabled input notifications` or `Host wrote input notifications`.
+- [ ] Note the `Connection params:` log line (negotiated interval).
+- [ ] Sticks, triggers, and ZR-pedal mouse aim respond without noticeable
+  lag; released sticks return to center.
+
+### User hardware test — 2026-12-05
+
+- The user flashed the 2026-12-04 build. The boot-log version line was not
+  reported to the assistant.
+- Switch, *Tears of the Kingdom*: bow aiming with the mouse is now very good,
+  close to mouse aiming in PC games. Occasional small jitter is still
+  noticeable but does not stop the build from being usable. Gains unchanged
+  (yaw 40 / pitch 150). Vibration setting, ZR-pedal aiming, and other Switch
+  inputs were not specifically reported.
+- XInput: the user tried connecting once or twice with no problem. Repeated
+  power-cycle reconnects, the `Connection params:` log, and stick/trigger
+  latency were not specifically checked. Whether the "connected, no input"
+  fix works is not yet established; it was intermittent before.
+- Open items: the remaining small aim jitter (cause not measured), and
+  longer-term XInput reconnect testing. The unchecked boxes above remain
+  pending.

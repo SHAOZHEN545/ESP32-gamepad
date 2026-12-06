@@ -2,6 +2,135 @@
 
 TaskHandle_t xinput_bt_task_handle = NULL;
 
+static const char *XI_TAG = "core_bt_xinput";
+
+// Send loop period. At the default 100 Hz FreeRTOS tick this rounds up to
+// one tick (10 ms). The loop used to compute 8 / portTICK_PERIOD_MS = 0 and
+// spin, sending a BLE notification on every ADC or mouse change. That is
+// more than a connection interval can carry, so the stack queued or dropped
+// them.
+#define XINPUT_SEND_PERIOD_MS 8
+// Resend the current state at least this often. A notification dropped under
+// congestion (for example, a stick returning to center) is then corrected
+// even if the input does not change again.
+#define XINPUT_REFRESH_MS 100
+
+/*
+ * Notification subscription restore.
+ *
+ * ESP-IDF 5.0.1's BLE HID device only sends an input report after the host
+ * writes that report's Client Characteristic Configuration descriptor (CCCD).
+ * It keeps that value only in RAM, so it is 0 after every power-up. A bonded
+ * host may assume the subscription persisted (BLE allows that) and never
+ * rewrite it. The PC then shows the controller as connected but receives no
+ * input until the pairing is removed and redone. To avoid that, the input
+ * report CCCD is re-enabled once a link is encrypted, unless the host has
+ * already written it on this connection.
+ */
+static esp_gatt_if_t s_hid_gatts_if = ESP_GATT_IF_NONE;
+static uint16_t s_input_ccc_handle = 0;
+static uint16_t s_conn_id = 0;
+static bool s_input_ccc_written = false;
+
+// Finds the input report's CCCD in the HID service attribute table. The
+// Report Reference descriptor holds {report ID, report type}; for an input
+// report, the CCCD is the attribute just before it.
+static void xinput_find_input_ccc(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+    if (param->add_attr_tab.status != ESP_GATT_OK ||
+        param->add_attr_tab.svc_uuid.len != ESP_UUID_LEN_16 ||
+        param->add_attr_tab.svc_uuid.uuid.uuid16 != ESP_GATT_UUID_HID_SVC)
+    {
+        return;
+    }
+
+    for (uint16_t i = 1; i < param->add_attr_tab.num_handle; i++)
+    {
+        uint16_t length = 0;
+        const uint8_t *value = NULL;
+        if (esp_ble_gatts_get_attr_value(param->add_attr_tab.handles[i], &length, &value) != ESP_GATT_OK)
+        {
+            continue;
+        }
+        if (length == 2 && value != NULL &&
+            value[0] == XI_INPUT_REPORT_ID && value[1] == ESP_HID_REPORT_TYPE_INPUT)
+        {
+            s_hid_gatts_if = gatts_if;
+            s_input_ccc_handle = param->add_attr_tab.handles[i - 1];
+            ESP_LOGI(XI_TAG, "Input report CCCD handle: 0x%04x", s_input_ccc_handle);
+            return;
+        }
+    }
+    ESP_LOGW(XI_TAG, "Input report CCCD not found; notifications will not be restored.");
+}
+
+// GATTS callback: forwards everything to the ESP-IDF HID device handler and
+// tracks what the subscription restore needs.
+static void xinput_gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+    esp_hidd_gatts_event_handler(event, gatts_if, param);
+
+    switch (event)
+    {
+        case ESP_GATTS_CREAT_ATTR_TAB_EVT:
+            xinput_find_input_ccc(gatts_if, param);
+            break;
+        case ESP_GATTS_CONNECT_EVT:
+            s_conn_id = param->connect.conn_id;
+            s_input_ccc_written = false;
+            break;
+        case ESP_GATTS_WRITE_EVT:
+            if (s_input_ccc_handle != 0 && param->write.handle == s_input_ccc_handle)
+            {
+                s_input_ccc_written = true;
+                ESP_LOGI(XI_TAG, "Host wrote input notifications: 0x%02x",
+                    (param->write.len > 0 && param->write.value) ? param->write.value[0] : 0);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+// Runs in the Bluetooth task on successful encryption.
+static void xinput_restore_input_notifications(esp_bd_addr_t bda)
+{
+    if (s_input_ccc_written || s_input_ccc_handle == 0 || s_hid_gatts_if == ESP_GATT_IF_NONE)
+    {
+        return;
+    }
+
+    // Deliver a host-style CCCD write (notifications on) to the HID handler,
+    // which is all it needs to start accepting input reports again.
+    static uint8_t notify_on[2] = {0x01, 0x00};
+    esp_ble_gatts_cb_param_t write = {0};
+    write.write.conn_id = s_conn_id;
+    memcpy(write.write.bda, bda, ESP_BD_ADDR_LEN);
+    write.write.handle = s_input_ccc_handle;
+    write.write.len = sizeof(notify_on);
+    write.write.value = notify_on;
+    esp_hidd_gatts_event_handler(ESP_GATTS_WRITE_EVT, s_hid_gatts_if, &write);
+    ESP_LOGI(XI_TAG, "Re-enabled input notifications for this host.");
+}
+
+// Ask for a short connection interval so paced reports leave promptly. The
+// host may refuse or choose another value; the result is logged in the GAP
+// callback.
+static void xinput_request_fast_connection(esp_bd_addr_t bda)
+{
+    esp_ble_conn_update_params_t params = {0};
+    memcpy(params.bda, bda, ESP_BD_ADDR_LEN);
+    params.min_int = 0x06;  // 7.5 ms (units of 1.25 ms)
+    params.max_int = 0x0C;  // 15 ms
+    params.latency = 0;
+    params.timeout = 400;   // 4 s (units of 10 ms)
+    esp_err_t err = esp_ble_gap_update_conn_params(&params);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(XI_TAG, "Connection parameter request failed: %s", esp_err_to_name(err));
+    }
+}
+
 // XINPUT BLE HIDD callback
 void xinput_ble_hidd_cb(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
 {
@@ -103,12 +232,24 @@ void xinput_ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
         if (!param->ble_security.auth_cmpl.success) {
             ESP_LOGE(TAG, "BLE GAP AUTH ERROR: 0x%x", param->ble_security.auth_cmpl.fail_reason);
+            ESP_LOGE(TAG, "Encryption failed, so no input is sent on this link. If this repeats, "
+                "remove the controller from the PC's Bluetooth devices and pair it again.");
         } else {
             ESP_LOGI(TAG, "BLE GAP AUTH SUCCESS");
             //ble_hid_task_start_up();//todo: this should be on auth_complete (in GAP)
+            xinput_restore_input_notifications(param->ble_security.auth_cmpl.bd_addr);
+            xinput_request_fast_connection(param->ble_security.auth_cmpl.bd_addr);
             hoja_event_cb(HOJA_EVT_BT, HEVT_BT_CONNECTED, 0x00);
             xinput_start_task();
         }
+        break;
+
+    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+        ESP_LOGI(TAG, "Connection params: status %d, interval %u us, latency %u, timeout %u ms",
+            param->update_conn_params.status,
+            (unsigned int) param->update_conn_params.conn_int * 1250U,
+            (unsigned int) param->update_conn_params.latency,
+            (unsigned int) param->update_conn_params.timeout * 10U);
         break;
 
     case ESP_GAP_BLE_KEY_EVT: //shows the ble key info share with peer device to the user.
@@ -164,6 +305,7 @@ uint8_t xinput_hidd_service_uuid128[] = {
 util_bt_app_params_s xinput_app_params = {
     .ble_hidd_cb        = xinput_ble_hidd_cb,
     .ble_gap_cb         = xinput_ble_gap_cb,
+    .ble_gatts_cb       = xinput_gatts_event_handler,
     .bt_mode            = ESP_BT_MODE_BLE,
     .appearance         = ESP_HID_APPEARANCE_GAMEPAD,
     .uuid128            = xinput_hidd_service_uuid128,
@@ -198,6 +340,12 @@ void xinput_bt_sendinput_task(void * param)
     xi_input_s xi_input_last = {0};
     uint8_t xi_buffer[XI_HID_LEN];
 
+    const TickType_t period = (pdMS_TO_TICKS(XINPUT_SEND_PERIOD_MS) > 0) ? pdMS_TO_TICKS(XINPUT_SEND_PERIOD_MS) : 1;
+    const TickType_t refresh = (pdMS_TO_TICKS(XINPUT_REFRESH_MS) > 0) ? pdMS_TO_TICKS(XINPUT_REFRESH_MS) : 1;
+    TickType_t last_wake = xTaskGetTickCount();
+    // Send the current state right after connecting.
+    TickType_t last_send = last_wake - refresh;
+
     for(;;)
     {
         hoja_analog_cb();
@@ -228,13 +376,16 @@ void xinput_bt_sendinput_task(void * param)
         uint8_t ud = (1 - hoja_processed_buttons.dpad_down) + hoja_processed_buttons.dpad_up;
         xi_input.dpad_hat = util_get_dpad_hat(HAT_MODE_XINPUT, lr, ud);
 
-        if (xinput_compare(&xi_input, &xi_input_last))
+        TickType_t now = xTaskGetTickCount();
+        if (xinput_compare(&xi_input, &xi_input_last) || (now - last_send) >= refresh)
         {
             memcpy(xi_buffer, &xi_input, XI_HID_LEN);
             esp_hidd_dev_input_set(xinput_app_params.hid_dev, 0, XI_INPUT_REPORT_ID, xi_buffer, XI_HID_LEN);
             memcpy(&xi_input_last, &xi_input, sizeof(xi_input_s));
+            last_send = now;
         }
-        vTaskDelay(8/portTICK_PERIOD_MS);
+        // At most one report per period, on a steady cadence.
+        vTaskDelayUntil(&last_wake, period);
     }
 }
 

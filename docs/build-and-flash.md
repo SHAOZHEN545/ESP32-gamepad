@@ -49,6 +49,21 @@ On the first build after moving the project, a new `build` directory is expected
 Do not reuse the old `examples/Combo-NS-XBox/build` cache because it contains the
 old absolute path.
 
+## Check which firmware is on the board
+
+Flashing is not needed for this. In an ESP-IDF 5.0 PowerShell, run:
+
+```powershell
+cd C:\ESP32-gamepad-project-files\ESP32-gamepad\apps\controller
+idf.py -p COM7 monitor
+```
+
+Press **EN/RESET** once (not BOOT). Near the top of the boot log, the
+`App version:` line shows the git commit the firmware was built from (with
+`-dirty` if there were uncommitted changes), and `Compile time:` shows when.
+Press `Ctrl+]` to exit. Resetting the board briefly disconnects it from the
+console or PC.
+
 ## Find the serial port
 
 Connect the ESP32 and check **Device Manager → Ports (COM & LPT)**. Note the port

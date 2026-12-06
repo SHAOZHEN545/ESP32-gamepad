@@ -20,20 +20,29 @@ static int16_t clamp_i16(int32_t value)
     return (int16_t)value;
 }
 
-static void update_switch_mouse_gyro(bool zr_pressed)
+/* ZR selects the CH9350 aim path. In Switch mode the mouse right button also
+ * counts, so it can draw and release a bow. */
+static bool aim_pressed(void)
 {
-    /* Drain motion while the aim modifier is up so it cannot carry into the
-     * next ZR press. The CH9350 has no accelerometer, so accel remains zero. */
+    return touch_trigger_zr_pressed() ||
+        (s_core == HOJA_CORE_NS && s_mouse_enabled && mouse_input_right_pressed());
+}
+
+/* Runs in the Switch 0x30 report task once per sent report, and nowhere
+ * else, so each CH9350 delta reaches exactly one report. Motion is drained
+ * while ZR is up too, so it cannot carry into the next ZR press. */
+static void fill_switch_imu_sample(ns_imu_sample_s *sample)
+{
     mouse_motion_t motion = mouse_input_read_motion();
-    ns_imu_sample_s sample = {0};
 
-    if (s_mouse_enabled && zr_pressed && ns_imu_is_enabled()) {
+    /* The CH9350 has no accelerometer. Default 0; see board_config.h. */
+    sample->az = BOARD_MOUSE_GYRO_ACCEL_Z_RAW;
+
+    if (s_mouse_enabled && aim_pressed()) {
         /* Flip both axes based on the first Switch hardware aim test. */
-        sample.gz = clamp_i16(-(int32_t)motion.x * BOARD_MOUSE_GYRO_YAW_RAW_PER_DELTA);
-        sample.gx = clamp_i16((int32_t)motion.y * BOARD_MOUSE_GYRO_PITCH_RAW_PER_DELTA);
+        sample->gz = clamp_i16(-(int32_t)motion.x * BOARD_MOUSE_GYRO_YAW_RAW_PER_DELTA);
+        sample->gx = clamp_i16((int32_t)motion.y * BOARD_MOUSE_GYRO_PITCH_RAW_PER_DELTA);
     }
-
-    ns_imu_set_sample(&sample);
 }
 
 void controller_input_init(void)
@@ -75,8 +84,7 @@ static void read_buttons(void)
     hoja_button_data.button_left = !util_getbit(gpio, BOARD_GPIO_BTN_Y);
 
     bool zl = touch_trigger_zl_pressed();
-    bool zr = touch_trigger_zr_pressed() ||
-        (s_core == HOJA_CORE_NS && s_mouse_enabled && mouse_input_right_pressed());
+    bool zr = aim_pressed();
     hoja_button_data.trigger_zl = zl;
     hoja_button_data.trigger_zr = zr;
     hoja_analog_data.lt_a = zl ? 255 : 0;
@@ -98,12 +106,17 @@ static void read_analog_sticks(void)
     bool switch_axis_direction = s_core == HOJA_CORE_NS;
     stick_position_t left = analog_sticks_read_left(switch_axis_direction);
     stick_position_t right = analog_sticks_read_right(switch_axis_direction);
-    bool zr_pressed = touch_trigger_zr_pressed() ||
-        (s_core == HOJA_CORE_NS && s_mouse_enabled && mouse_input_right_pressed());
 
     if (s_core == HOJA_CORE_NS) {
-        update_switch_mouse_gyro(zr_pressed);
-    } else if (zr_pressed && s_mouse_enabled) {
+        /* This callback also runs while the Switch core answers
+         * sub-commands, so it must not consume mouse motion that a 0x30
+         * report still needs. fill_switch_imu_sample() owns that motion
+         * while IMU input is enabled. Otherwise drop it here so stale motion
+         * cannot jump the aim when IMU input starts. */
+        if (!ns_imu_is_enabled()) {
+            (void)mouse_input_read_motion();
+        }
+    } else if (s_mouse_enabled && aim_pressed()) {
         right = mouse_input_read_stick();
     }
 
@@ -125,4 +138,5 @@ void controller_input_register_callbacks(void)
     hoja_register_button_callback(read_buttons);
     hoja_register_analog_callback(read_analog_sticks);
     hoja_register_event_callback(handle_event);
+    ns_imu_register_sample_callback(fill_switch_imu_sample);
 }

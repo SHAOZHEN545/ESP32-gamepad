@@ -39,6 +39,12 @@
  * axis. The previous common value was 80; 160 was too fast in hardware. */
 #define BOARD_MOUSE_GYRO_YAW_RAW_PER_DELTA 40
 #define BOARD_MOUSE_GYRO_PITCH_RAW_PER_DELTA 150
+/* Synthetic accelerometer Z value sent with every Switch IMU sample. 0 keeps
+ * the original behavior (no gravity: all accelerometer axes are zero). As an
+ * experiment, about 4096 (1 g at the Pro Controller's default +/-8 g range)
+ * makes the controller look like it is resting level. The correct sign is not
+ * verified, so try -4096 if 4096 makes aiming worse. */
+#define BOARD_MOUSE_GYRO_ACCEL_Z_RAW 0
 
 // Analog joystick channels on ADC1.
 #define BOARD_ADC_LS_X ADC_CHANNEL_4 // GPIO32

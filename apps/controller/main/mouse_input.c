@@ -22,6 +22,15 @@
 #define MOUSE_IDLE_TIMEOUT_MS 40
 #define CH9350_MOUSE_REPORT_SIZE 7
 #define CH9350_MOUSE_RIGHT_BUTTON 0x02
+/* The reader blocks until UART data arrives. If nothing arrives within this
+ * time, the mouse counts as stopped (used by the XInput right-stick path). */
+#define MOUSE_READ_TIMEOUT_MS 10
+/* Hand received bytes to the reader after one frame's worth of bytes, or
+ * after 3 idle symbol times (about 0.3 ms at 115200 baud). The driver
+ * defaults (120 bytes / 10 symbols) could hold fast-mouse data back for
+ * more than 10 ms. */
+#define MOUSE_UART_RX_FULL_THRESHOLD CH9350_MOUSE_REPORT_SIZE
+#define MOUSE_UART_RX_TIMEOUT_SYMBOLS 3
 
 static const char *TAG = "mouse_input";
 static int32_t s_delta_x;
@@ -46,17 +55,35 @@ static void reader_task(void *parameters)
         return;
     }
 
+    const TickType_t read_timeout = (pdMS_TO_TICKS(MOUSE_READ_TIMEOUT_MS) > 0)
+        ? pdMS_TO_TICKS(MOUSE_READ_TIMEOUT_MS) : 1;
     bool mouse_was_moving = false;
     uint8_t frame[CH9350_MOUSE_REPORT_SIZE] = {0};
     size_t frame_length = 0;
     while (true) {
-        int length = uart_read_bytes(UART_PORT, data, BUFFER_SIZE, 0);
+        /* Wait for the first byte, then take everything already buffered.
+         * Each frame is forwarded as soon as it arrives instead of once per
+         * 10 ms scheduler tick, so the Switch 0x30 report task drains an
+         * even amount of motion on every report. */
+        int length = uart_read_bytes(UART_PORT, data, 1, read_timeout);
+        if (length < 0) {
+            length = 0;
+        }
+        if (length > 0) {
+            size_t buffered = 0;
+            if (uart_get_buffered_data_len(UART_PORT, &buffered) == ESP_OK && buffered > 0) {
+                if (buffered > BUFFER_SIZE - 1) {
+                    buffered = BUFFER_SIZE - 1;
+                }
+                int more = uart_read_bytes(UART_PORT, data + 1, buffered, 0);
+                if (more > 0) {
+                    length += more;
+                }
+            }
+        }
         bool found_delta = false;
 
         for (int i = 0; i < length; ++i) {
-            if (i > 0 && (i % 256) == 0) {
-                vTaskDelay(1);
-            }
             uint8_t byte = data[i];
             if (frame_length == 0 && byte != 0x57) continue;
             if (frame_length == 1 && byte != 0xAB) {
@@ -85,10 +112,12 @@ static void reader_task(void *parameters)
         if (found_delta) {
             mouse_was_moving = true;
         } else if (length == 0 && mouse_was_moving) {
+            /* No UART data for MOUSE_READ_TIMEOUT_MS: the mouse stopped. */
             s_last_move_ms = esp_log_timestamp() - (MOUSE_IDLE_TIMEOUT_MS + 1);
             mouse_was_moving = false;
         }
-        vTaskDelay(1);
+        /* No delay here: uart_read_bytes() above blocks until data arrives
+         * or read_timeout passes. */
     }
 }
 
@@ -107,6 +136,8 @@ void mouse_input_start(void)
     ESP_ERROR_CHECK(uart_set_pin(
         UART_PORT, UART_PIN_NO_CHANGE, BOARD_MOUSE_UART_RX_GPIO,
         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_PORT, MOUSE_UART_RX_FULL_THRESHOLD));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(UART_PORT, MOUSE_UART_RX_TIMEOUT_SYMBOLS));
     xTaskCreate(reader_task, "ch9350_reader", 4096, NULL, 5, NULL);
     ESP_LOGI(TAG, "CH9350 mouse input started");
 }

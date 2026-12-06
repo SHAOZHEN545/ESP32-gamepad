@@ -28,7 +28,10 @@ typedef struct
     // CB for BLE
     esp_event_handler_t ble_hidd_cb;
     esp_gap_ble_cb_t ble_gap_cb;
-    
+    // Optional BLE GATTS callback. NULL registers esp_hidd_gatts_event_handler.
+    // A custom callback must forward every event to esp_hidd_gatts_event_handler.
+    esp_gatts_cb_t ble_gatts_cb;
+
     esp_hidd_dev_t *hid_dev;
     esp_bt_mode_t bt_mode;
     uint8_t *uuid128;

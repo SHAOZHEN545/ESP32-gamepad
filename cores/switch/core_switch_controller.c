@@ -190,7 +190,7 @@ void ns_controller_input_task_set(ns_report_mode_t report_mode_type)
             }
             _ns_reporting_mode = NS_REPORT_MODE_FULL;
             xTaskCreatePinnedToCore(ns_report_task_sendstandard, 
-                            "Standard Send Task", 2048,
+                            "Standard Send Task", 3072,
                             NULL, 0, &ns_bt_task_handle, 0);
             break;
 
