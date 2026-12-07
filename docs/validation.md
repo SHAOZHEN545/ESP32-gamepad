@@ -233,3 +233,184 @@ XInput (B-held boot):
 - Open items: the remaining small aim jitter (cause not measured), and
   longer-term XInput reconnect testing. The unchecked boxes above remain
   pending.
+
+## XInput stick lag, congestion errors, and crash — 2026-12-05
+
+### Report
+
+- The user reflashed `6f00cc3` (boot log: `App version: 6f00cc3`, compiled
+  Dec 5 2026 23:25:32) and played *Dynasty Warriors: Origins* on Steam in
+  XInput mode. Buttons were mostly fine, but both sticks lagged: a stick move
+  often got no response at first, then the character moved, and then kept
+  over-reacting. The user says the build that was on the board before this
+  flash did not lag like this.
+- Serial log: `BLE GAP AUTH SUCCESS`, then `Re-enabled input notifications
+  for this host` (the PC did not write the CCCD on this connection), and
+  `Connection params: status 0, interval 15000 us, latency 0, timeout
+  4000 ms`. After that, runs of `BLE_HIDD: Send Input Indicate Failed: -1`,
+  about one every 100 ms during some periods and several every 10 ms during
+  stick movement.
+- After about 373 s the board crashed: `Guru Meditation Error: Core 0
+  panic'ed (StoreProhibited)` in `tlsf_malloc`, called from the BT controller
+  task (`host_recv_pkt_cb` → `fixed_queue_enqueue`). That is heap corruption,
+  detected later by an unrelated allocation. The board rebooted, and with no
+  button held it started in Switch mode.
+
+### Analysis
+
+- `-1` is `ESP_FAIL` from `esp_ble_gatts_send_indicate()`, which ESP-IDF
+  5.0.1 returns when the L2CAP ATT channel is congested
+  (`L2CA_CheckIsCongest`). The stack accepts notifications until the
+  controller's LE buffers and then the L2CAP queue are full. While a stick
+  changes every 10 ms and the host acknowledges on a 15 ms interval, or
+  during any pause on the PC side, reports pile up. Each new report waits
+  behind older ones, so the host gets stale stick positions late and keeps
+  getting them after the stick stops: lag followed by over-reaction.
+- `6f00cc3` made this worse in two ways:
+  - A report that failed with congestion was still marked as sent. A stick
+    held at the rim or at center (both stable values) then went unsent until
+    the 100 ms refresh, which could fail again.
+  - The 2048-byte send task logged every failure from inside
+    `esp_hidd_dev_input_set()`.
+- Not confirmed: the heap corruption's exact source. Candidates are:
+  - The send task's 2048-byte stack overflowing while it logged a failure.
+    Task stacks are heap blocks, so an overflow corrupts the neighboring
+    heap block.
+  - The disconnect handler deleting the send task while that task held a
+    lock.
+  - A Bluetooth stack fault under sustained congestion.
+
+  Before `6f00cc3` the loop also sent on every change, and that loop spun
+  without a delay. So congestion was probably possible then too. Why it did
+  not show up as lag before is not established.
+
+### Change (shared library: `cores/core_bt_xinput.c`, XInput only)
+
+- Before sending, the task counts notifications still waiting in the BLE
+  controller. This is the stack's free LE buffer count
+  (`esp_ble_get_sendable_packets_num()`) subtracted from the largest count
+  seen. While two or more are waiting, the report is held back. The
+  following 10 ms periods retry with the newest state. The host's copy is
+  therefore at most about one connection interval behind, and congestion
+  failures should no longer occur in normal use.
+- A report counts as sent only when `esp_hidd_dev_input_set()` returns
+  `ESP_OK`. Otherwise the current state is retried every period.
+- The send task is created once, never deleted on disconnect, and idles
+  while disconnected. This removes the "Device Not Connected" errors before
+  the GATT connect event. Its stack is 4096 bytes.
+- The "host wrote the CCCD" flag is cleared on disconnect instead of on
+  connect, because encryption can complete before the GATT connect event.
+- Every 10 s while connected, the log prints `Last 10 s: sent N, held back
+  N (link busy), errors N, max waiting N`.
+- Switch mode is not affected by this change. AGENTS.md asks for both modes
+  to be validated after shared-library changes, so a Switch smoke test is
+  still listed below.
+
+### Build
+
+- `scripts/build-controller.ps1 -Clean` succeeded on 2026-12-05 (ESP-IDF
+  5.0.1, image 0xedf30 bytes, 7% of the app partition free). No new warnings
+  in `core_bt_xinput.c`.
+
+### Hardware checks pending
+
+- [ ] XInput, Steam: sticks respond immediately with no delayed start and no
+  over-run after release, in *Dynasty Warriors: Origins* and in Steam's
+  controller test.
+- [ ] No `Send Input Indicate Failed` lines during play. Report the
+  `Last 10 s:` lines, especially `held back` and `max waiting`, during
+  heavy stick use.
+- [ ] Play for at least 15 minutes with no crash or disconnect.
+- [ ] Power-cycle the controller twice with the PC on; input works each time
+  without re-pairing.
+- [ ] Switch: connects and plays normally (smoke test after a shared-library
+  change).
+
+### User hardware test of the limit-2 build — 2026-12-05
+
+- Boot log: `App version: 6f00cc3-dirty`, compiled Dec 5 2026 23:43:42.
+  XInput mode, mouse disabled.
+- Connected without re-pairing (`Re-enabled input notifications for this
+  host`). Interval still 15 ms; the 7.5-15 ms request was skipped as
+  `connection parameter already set`.
+- About 280 s of play: no `Send Input Indicate Failed`, no crash, and every
+  10 s line showed `errors 0`.
+- The user still felt slight stick lag.
+- The 10 s lines showed `max waiting 2` every time. Sent counts were 88 to
+  153, and held-back counts were 30 to 649. In the busiest periods, for
+  example `sent 139, held back 495`, only about 22% of due reports went out
+  at once. That is about 14 reports per second overall, or about 22 per
+  second while the stick was moving.
+- So reports were waiting on host acknowledgements, not on errors. With a
+  15 ms interval and every connection event serviced, two reports in flight
+  should allow far more than that. The host acknowledged the ESP32's packets
+  much more slowly than every interval. Possible causes, none confirmed:
+  - The PC's Bluetooth adapter was busy (other Bluetooth devices or 2.4 GHz
+    Wi-Fi sharing the radio).
+  - The ESP32 was missing connection events.
+
+### Follow-up change (shared library: `cores/core_bt_xinput.c`, XInput only)
+
+- `XINPUT_MAX_IN_FLIGHT` raised from 2 to 5. A limit of 2 held reports back
+  for most of each gap between acknowledgements, so the host's position was
+  often a whole gap old. With 5, about 50 ms of reports can wait, which
+  covers a slower host while still bounding the backlog. If the controller
+  has fewer than 5 LE buffers, the limit becomes that count, so reports
+  never spill into the L2CAP queue.
+- The connection request is now 7.5 to 11.25 ms. ESP-IDF skips a request
+  whose maximum equals the current interval, so the old 7.5-15 ms request
+  never reached the PC.
+- The 10 s log line now also prints:
+  - The controller buffer total.
+  - The average time a due report was held before sending.
+  - The average and longest time from sending a report to the host's
+    acknowledgement. Its resolution is 10 ms.
+
+### Build
+
+- `scripts/build-controller.ps1 -Clean` succeeded (image 0xee1c0 bytes, 7% of
+  the app partition free). No new warnings in `core_bt_xinput.c`.
+
+### Hardware checks pending
+
+- [ ] Sticks feel immediate in *Dynasty Warriors: Origins*.
+- [ ] Record the `Connection params:` line after connecting. Did the PC
+  accept 7.5 to 11.25 ms?
+- [ ] Record several `Last 10 s:` lines from heavy stick use: `held avg`,
+  `to ack avg/max`, and the buffer total.
+- [ ] No `Send Input Indicate Failed` and no crash during at least 15 minutes
+  of play.
+- [ ] Note whether other Bluetooth devices (headphones, mouse, keyboard) were
+  connected to the PC and whether the PC was on 2.4 GHz Wi-Fi.
+- [ ] Switch: smoke test after the shared-library change.
+
+### User hardware test of the limit-5 build — 2026-12-06
+
+- Boot log: `App version: 6f00cc3-dirty`, compiled Dec 6 2026 00:06:23.
+  XInput mode, mouse disabled.
+- Connected without re-pairing (`Re-enabled input notifications for this
+  host`). The PC accepted the shorter interval: `Connection params: status 0,
+  interval 11250 us, latency 0, timeout 4000 ms`.
+- About 135 s of 10 s lines:
+  - `held back 0`, `errors 0`, and `held avg 0 ms` on every line.
+  - `max waiting` 0 to 2 of 10 controller buffers.
+  - `to ack` averaged 36 to 52 ms; the longest was 69 to 108 ms.
+  - Sent counts were 99 to 329 per 10 s.
+- The user says the sticks now feel smooth ("挺丝滑的").
+- Interpretation:
+  - No report was held, and no more than 2 waited in the controller. So
+    every stick change left on the next 10 ms period without a backlog.
+  - The limit of 5 was never reached in this run.
+  - Since the limit-2 test, both the limit and the connection interval
+    changed, and the PC's radio conditions may differ too. The improvement
+    cannot be attributed to one change.
+  - The PC still takes about 40 to 50 ms on average to acknowledge a report,
+    about four 11.25 ms intervals.
+- Not compared: the pre-session build `6afaeca`. The user found this build
+  good enough without it.
+- Follow-up the same day: the user played *Dynasty Warriors: Origins* on the
+  PC for more than 40 minutes with no problems: no lag, disconnect, or crash.
+  The 40-minute serial log was not shared.
+- Still pending:
+  - Power-cycle reconnects.
+  - The Switch smoke test. The user will check Switch play later.

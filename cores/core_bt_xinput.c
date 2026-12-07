@@ -1,19 +1,39 @@
 #include "core_bt_xinput.h"
+#include "esp_gatt_common_api.h"
 
 TaskHandle_t xinput_bt_task_handle = NULL;
 
 static const char *XI_TAG = "core_bt_xinput";
 
 // Send loop period. At the default 100 Hz FreeRTOS tick this rounds up to
-// one tick (10 ms). The loop used to compute 8 / portTICK_PERIOD_MS = 0 and
-// spin, sending a BLE notification on every ADC or mouse change. That is
-// more than a connection interval can carry, so the stack queued or dropped
-// them.
+// one tick (10 ms).
 #define XINPUT_SEND_PERIOD_MS 8
-// Resend the current state at least this often. A notification dropped under
-// congestion (for example, a stick returning to center) is then corrected
-// even if the input does not change again.
+// Resend the current state at least this often while connected.
 #define XINPUT_REFRESH_MS 100
+// Most input reports allowed to wait in the BLE controller at once.
+//
+// A notification that the stack accepts waits in the controller until the
+// host acknowledges it. Sending faster than the host polls the link (for
+// example, a stick that changes every 10 ms on a 15 ms connection interval)
+// fills those buffers, then the L2CAP queue, and each new report waits behind
+// older ones: the stick reacts late and then keeps moving after release.
+// When the queue is full, esp_ble_gatts_send_indicate() fails with ESP_FAIL
+// ("Send Input Indicate Failed: -1"). Holding new reports back while the
+// queue is long keeps the reports the host receives recent.
+//
+// The limit must still cover the gap between host acknowledgements. In the
+// 2026-12-05 test with a limit of 2, most due reports were held back and only
+// about 10 to 20 per second got out while a stick moved. The host then saw
+// each new position late, even with no errors.
+#define XINPUT_MAX_IN_FLIGHT 5
+// Send times remembered for the send-to-acknowledge statistic. Must be at
+// least XINPUT_MAX_IN_FLIGHT.
+#define XINPUT_ACK_TRACK_MAX 8
+// Send task stack. ESP-IDF logging from inside esp_hidd_dev_input_set() needs
+// more than the previous 2048 bytes.
+#define XINPUT_TASK_STACK_SIZE 4096
+// Log link statistics this often while connected.
+#define XINPUT_STATS_MS 10000
 
 /*
  * Notification subscription restore.
@@ -77,6 +97,10 @@ static void xinput_gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t
             break;
         case ESP_GATTS_CONNECT_EVT:
             s_conn_id = param->connect.conn_id;
+            break;
+        case ESP_GATTS_DISCONNECT_EVT:
+            // Cleared here, not on connect: encryption (which triggers the
+            // restore) can complete before the GATT connect event arrives.
             s_input_ccc_written = false;
             break;
         case ESP_GATTS_WRITE_EVT:
@@ -113,15 +137,18 @@ static void xinput_restore_input_notifications(esp_bd_addr_t bda)
     ESP_LOGI(XI_TAG, "Re-enabled input notifications for this host.");
 }
 
-// Ask for a short connection interval so paced reports leave promptly. The
-// host may refuse or choose another value; the result is logged in the GAP
-// callback.
+// Ask for a short connection interval so reports leave promptly. The host may
+// refuse or choose another value; the result is logged in the GAP callback.
+//
+// The maximum must be below the PC's usual 15 ms. ESP-IDF skips the request as
+// "already set" when the maximum equals the current interval, which is what
+// happened with a 7.5-15 ms request.
 static void xinput_request_fast_connection(esp_bd_addr_t bda)
 {
     esp_ble_conn_update_params_t params = {0};
     memcpy(params.bda, bda, ESP_BD_ADDR_LEN);
     params.min_int = 0x06;  // 7.5 ms (units of 1.25 ms)
-    params.max_int = 0x0C;  // 15 ms
+    params.max_int = 0x09;  // 11.25 ms
     params.latency = 0;
     params.timeout = 400;   // 4 s (units of 10 ms)
     esp_err_t err = esp_ble_gap_update_conn_params(&params);
@@ -166,7 +193,9 @@ void xinput_ble_hidd_cb(void *handler_args, esp_event_base_t base, int32_t id, v
     }
     case ESP_HIDD_DISCONNECT_EVENT: {
         ESP_LOGI(TAG, "DISCONNECT: %s", esp_hid_disconnect_reason_str(esp_hidd_dev_transport_get(param->disconnect.dev), param->disconnect.reason));
-        xinput_stop_task();
+        // The send task keeps running and idles until the next connection.
+        // Deleting it here could stop it while it holds a logging or
+        // Bluetooth stack lock.
         esp_hid_ble_gap_adv_start();
         break;
     }
@@ -331,6 +360,89 @@ bool xinput_compare(xi_input_s *one, xi_input_s *two)
     return ret;
 }
 
+// Number of notifications sitting in the BLE controller, waiting for the host
+// to acknowledge them. The stack's free-buffer count drops when a packet is
+// handed to the controller and rises when the controller reports it
+// completed. The total is not exported, so it is learned as the largest free
+// count seen; until the link has been idle once, this undercounts, which only
+// lets reports through sooner.
+static uint16_t s_controller_buffers = 0;
+
+static uint16_t xinput_controller_in_flight(void)
+{
+    uint16_t free_buffers = esp_ble_get_sendable_packets_num();
+    if (free_buffers > s_controller_buffers)
+    {
+        s_controller_buffers = free_buffers;
+    }
+    return s_controller_buffers - free_buffers;
+}
+
+// Send times of reports still waiting for the host's acknowledgement, oldest
+// first. The controller completes packets in order, so when fewer packets are
+// waiting than are listed here, the oldest entries have been acknowledged.
+typedef struct
+{
+    int64_t sent_us[XINPUT_ACK_TRACK_MAX];
+    uint8_t head;
+    uint8_t count;
+
+    // Statistics since the last log line.
+    uint32_t acked;
+    int64_t ack_sum_us;
+    int64_t ack_max_us;
+} xinput_ack_tracker_s;
+
+static void xinput_ack_reset(xinput_ack_tracker_s *t)
+{
+    t->head = 0;
+    t->count = 0;
+}
+
+static void xinput_ack_reset_stats(xinput_ack_tracker_s *t)
+{
+    t->acked = 0;
+    t->ack_sum_us = 0;
+    t->ack_max_us = 0;
+}
+
+static void xinput_ack_pop(xinput_ack_tracker_s *t, int64_t now_us, bool record)
+{
+    if (record)
+    {
+        int64_t age = now_us - t->sent_us[t->head];
+        t->acked++;
+        t->ack_sum_us += age;
+        if (age > t->ack_max_us)
+        {
+            t->ack_max_us = age;
+        }
+    }
+    t->head = (t->head + 1) % XINPUT_ACK_TRACK_MAX;
+    t->count--;
+}
+
+// Records acknowledgements seen since the last call. Resolution is one send
+// period.
+static void xinput_ack_update(xinput_ack_tracker_s *t, uint16_t in_flight, int64_t now_us)
+{
+    while (t->count > in_flight)
+    {
+        xinput_ack_pop(t, now_us, true);
+    }
+}
+
+static void xinput_ack_push(xinput_ack_tracker_s *t, int64_t now_us)
+{
+    if (t->count == XINPUT_ACK_TRACK_MAX)
+    {
+        // Only possible while the buffer total is still undercounted.
+        xinput_ack_pop(t, now_us, false);
+    }
+    t->sent_us[(t->head + t->count) % XINPUT_ACK_TRACK_MAX] = now_us;
+    t->count++;
+}
+
 void xinput_bt_sendinput_task(void * param)
 {
     const char* TAG = "xinput_bt_sendinput_task";
@@ -342,12 +454,46 @@ void xinput_bt_sendinput_task(void * param)
 
     const TickType_t period = (pdMS_TO_TICKS(XINPUT_SEND_PERIOD_MS) > 0) ? pdMS_TO_TICKS(XINPUT_SEND_PERIOD_MS) : 1;
     const TickType_t refresh = (pdMS_TO_TICKS(XINPUT_REFRESH_MS) > 0) ? pdMS_TO_TICKS(XINPUT_REFRESH_MS) : 1;
+    const TickType_t stats_period = pdMS_TO_TICKS(XINPUT_STATS_MS);
     TickType_t last_wake = xTaskGetTickCount();
-    // Send the current state right after connecting.
-    TickType_t last_send = last_wake - refresh;
+    TickType_t last_send = last_wake;
+    TickType_t last_stats = last_wake;
+    // Send the current state as soon as a connection is ready.
+    bool force_send = true;
+
+    // Counters for the periodic link log.
+    uint32_t sent = 0;
+    uint32_t held_back = 0;
+    uint32_t send_errors = 0;
+    uint16_t max_in_flight = 0;
+    // When the report now due first became due, for the hold-time statistic.
+    bool was_due = false;
+    int64_t due_since_us = 0;
+    int64_t hold_sum_us = 0;
+    xinput_ack_tracker_s acks = {0};
 
     for(;;)
     {
+        TickType_t now = xTaskGetTickCount();
+
+        if (!esp_hidd_dev_connected(xinput_app_params.hid_dev))
+        {
+            force_send = true;
+            was_due = false;
+            last_stats = now;
+            sent = held_back = send_errors = 0;
+            max_in_flight = 0;
+            hold_sum_us = 0;
+            xinput_ack_reset(&acks);
+            xinput_ack_reset_stats(&acks);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
+
+        int64_t now_us = esp_timer_get_time();
+        uint16_t in_flight = xinput_controller_in_flight();
+        xinput_ack_update(&acks, in_flight, now_us);
+
         hoja_analog_cb();
         hoja_button_remap_process();
         xi_input.stick_left_x       = hoja_analog_data.ls_x << 4;
@@ -376,14 +522,82 @@ void xinput_bt_sendinput_task(void * param)
         uint8_t ud = (1 - hoja_processed_buttons.dpad_down) + hoja_processed_buttons.dpad_up;
         xi_input.dpad_hat = util_get_dpad_hat(HAT_MODE_XINPUT, lr, ud);
 
-        TickType_t now = xTaskGetTickCount();
-        if (xinput_compare(&xi_input, &xi_input_last) || (now - last_send) >= refresh)
+        bool due = force_send ||
+            xinput_compare(&xi_input, &xi_input_last) ||
+            (now - last_send) >= refresh;
+
+        if (due)
         {
-            memcpy(xi_buffer, &xi_input, XI_HID_LEN);
-            esp_hidd_dev_input_set(xinput_app_params.hid_dev, 0, XI_INPUT_REPORT_ID, xi_buffer, XI_HID_LEN);
-            memcpy(&xi_input_last, &xi_input, sizeof(xi_input_s));
-            last_send = now;
+            if (!was_due)
+            {
+                was_due = true;
+                due_since_us = now_us;
+            }
+            if (in_flight > max_in_flight)
+            {
+                max_in_flight = in_flight;
+            }
+
+            // With fewer controller buffers than the limit, a full controller
+            // would push reports into the L2CAP queue instead.
+            uint16_t limit = XINPUT_MAX_IN_FLIGHT;
+            if (s_controller_buffers > 0 && s_controller_buffers < limit)
+            {
+                limit = s_controller_buffers;
+            }
+
+            if (in_flight >= limit)
+            {
+                // Link busy: try again next period with the newest state.
+                held_back++;
+            }
+            else
+            {
+                memcpy(xi_buffer, &xi_input, XI_HID_LEN);
+                if (esp_hidd_dev_input_set(xinput_app_params.hid_dev, 0, XI_INPUT_REPORT_ID, xi_buffer, XI_HID_LEN) == ESP_OK)
+                {
+                    // Only a report the stack accepted counts as sent; after a
+                    // failure the state is retried until one goes through.
+                    memcpy(&xi_input_last, &xi_input, sizeof(xi_input_s));
+                    last_send = now;
+                    force_send = false;
+                    sent++;
+                    hold_sum_us += now_us - due_since_us;
+                    was_due = false;
+                    xinput_ack_push(&acks, now_us);
+                }
+                else
+                {
+                    send_errors++;
+                }
+            }
         }
+        else
+        {
+            // The input went back to what the host already has.
+            was_due = false;
+        }
+
+        if ((now - last_stats) >= stats_period)
+        {
+            // held: average time a due report waited before it was sent.
+            // to ack: average and longest time from handing a report to the
+            // controller until the host acknowledged it.
+            ESP_LOGI(TAG, "Last %u s: sent %lu, held back %lu, errors %lu, max waiting %u of %u buffers, "
+                "held avg %lu ms, to ack avg %lu ms max %lu ms",
+                (unsigned int) (XINPUT_STATS_MS / 1000),
+                (unsigned long) sent, (unsigned long) held_back, (unsigned long) send_errors,
+                (unsigned int) max_in_flight, (unsigned int) s_controller_buffers,
+                (unsigned long) (sent ? hold_sum_us / sent / 1000 : 0),
+                (unsigned long) (acks.acked ? acks.ack_sum_us / acks.acked / 1000 : 0),
+                (unsigned long) (acks.ack_max_us / 1000));
+            last_stats = now;
+            sent = held_back = send_errors = 0;
+            max_in_flight = 0;
+            hold_sum_us = 0;
+            xinput_ack_reset_stats(&acks);
+        }
+
         // At most one report per period, on a steady cadence.
         vTaskDelayUntil(&last_wake, period);
     }
@@ -391,12 +605,12 @@ void xinput_bt_sendinput_task(void * param)
 
 void xinput_start_task(void)
 {
-    if (xinput_bt_task_handle)
+    // Created once. The task idles while disconnected, so a reconnect or a
+    // repeated encryption event needs nothing more.
+    if (xinput_bt_task_handle == NULL)
     {
-        vTaskDelete(xinput_bt_task_handle);
-        xinput_bt_task_handle = NULL;
+        xTaskCreatePinnedToCore(xinput_bt_sendinput_task, "xinput_bt_task", XINPUT_TASK_STACK_SIZE, NULL, 0, &xinput_bt_task_handle, HOJA_CORE_CPU);
     }
-    xTaskCreatePinnedToCore(xinput_bt_sendinput_task, "xinput_bt_task", 2048, NULL, 0, &xinput_bt_task_handle, HOJA_CORE_CPU);
 }
 
 void xinput_stop_task(void)
